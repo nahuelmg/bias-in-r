@@ -1,0 +1,1128 @@
+---
+jupyter:
+  jupytext:
+    formats: ipynb,Rmd
+    text_representation:
+      extension: .Rmd
+      format_name: rmarkdown
+      format_version: '1.2'
+      jupytext_version: 1.17.2
+  kernelspec:
+    display_name: Python 3 (ipykernel)
+    language: python
+    name: python3
+---
+
+```{python}
+import sys, platform, os, time
+import numpy as np
+import matplotlib.pyplot as plt
+import healpy as hp
+import pickle
+
+from contextlib import contextmanager
+
+@contextmanager
+def suppress_stdout():
+    with open(os.devnull, "w") as devnull:
+        old_stdout = sys.stdout
+        sys.stdout = devnull
+        try:
+            yield
+        finally:
+            sys.stdout = old_stdout
+
+import emcee
+import multiprocessing
+from getdist import plots, MCSamples
+from tqdm import tqdm
+
+n_cores = multiprocessing.cpu_count()
+
+
+import matplotlib.pyplot as plt
+
+plt.rcParams['mathtext.fontset'] = 'stix'
+plt.rcParams['font.family'] = 'serif'
+
+# colors = ['#3C536D', '#DAC746', '#3390D7', '#DC4D57', '#237b68', '#B0705F']
+
+import matplotlib as mpl
+
+# Use a serif font for all text
+
+mpl.rcParams['font.family'] = 'serif'
+mpl.rcParams['font.size'] = 12  # Set global font size
+mpl.rcParams['mathtext.fontset'] = 'stix'  # Use Times-compatible math fonts
+mpl.rcParams['axes.titlesize'] = 16  # Larger title font
+mpl.rcParams['axes.labelsize'] = 14  # Larger axis label font
+```
+
+```{python}
+## binning
+
+def find_nearest(array, value):
+    array = np.asarray(array)
+    idx = (np.abs(array - value)).argmin()
+    return idx   #,array[idx]
+
+def compute_bins(lmin, lmax, Nbins, binning_type='no_binning',verbose=0):
+
+    if binning_type == 'no_binning':
+        
+        return None
+    
+    elif binning_type == 'by_number_modes':
+
+        num_modes = np.zeros(lmax+1)
+        cumulative_num_modes = np.zeros(lmax+1)
+
+        bin_edges = np.zeros(Nbins+1)
+        bin_edges[0] = lmin
+
+        cumulative = 0
+
+        for i in range(lmin,lmax+1):
+
+            num_modes[i] = 2*i +1 #num_modes per l
+
+            cumulative += num_modes[i]
+            cumulative_num_modes[i] = cumulative
+
+        for i in range(1,Nbins+1):
+
+            #Numero_de_modos_por_bin*i #cumulative modes up to bin "i"
+
+            bin_edges[i] = find_nearest(cumulative_num_modes, num_modes.sum() / Nbins * i)#Numero_de_modos_por_bin*i)
+
+        Num_modes_total = num_modes.sum()
+        Num_modes_per_bin = Num_modes_total / Nbins
+
+        if verbose == 1:
+
+            print(f'Total number of modes in (l_min = {lmin}, l_max = {lmax}) = {Num_modes_total}')
+            print("Number of modes in each bin = ", Num_modes_per_bin)
+
+        bin_edges = np.asarray(bin_edges,int)
+
+        return Num_modes_per_bin, bin_edges #, cumulative_num_modes
+
+    elif binning_type == 'equally_spaced':
+
+        bin_edges = np.zeros(Nbins+1)
+        bin_width = ( lmax - lmin ) / Nbins
+        
+        for i in range(Nbins+1):
+            bin_edges[i] = lmin + i * bin_width
+            
+        bin_edges = np.asarray(bin_edges,int)
+        
+        Num_modes_per_bin = np.zeros(Nbins)
+        
+        for i in range(Nbins):
+            
+            for j in range(bin_edges[i],bin_edges[i+1]):
+                
+                Num_modes_per_bin[i] += 2 * j + 1 
+
+        return Num_modes_per_bin, bin_edges #, cumulative_num_modes
+        
+def binning_dls(dls, lmin, lmax, Nbins, binning_type='no_binning', ell=None, clmean=False):
+    
+    if binning_type == 'no_binning':
+        
+        if ell.all == None:
+            
+            ell_binned = np.arange(lmin,lmax+1)
+        
+        else:
+            
+            ell_binned = ell
+        
+        dls_binned = dls
+        
+        deltaell_binned = np.ones( len( dls ) )
+        
+        return ell_binned, dls_binned, deltaell_binned, bin_edges
+    
+    else:
+        
+        Numero_de_modos_por_bin, bin_edges = compute_bins(lmin,lmax,Nbins,binning_type=binning_type) 
+
+        if ell.all == None:
+            ell_to_bin = np.arange(lmin,lmax+1)
+        else:
+            ell_to_bin = ell
+
+        dls_to_bin = dls
+
+        ell_binned_weigthed_sum = np.zeros(Nbins)
+        dls_binned_sum = np.zeros(Nbins)
+        count_bin = np.zeros(Nbins)
+        
+        bin_indices = np.digitize(ell_to_bin,bin_edges)
+
+        for i in range( Nbins ):
+            mask = ( bin_indices == i+1 )
+            count_bin[i] = np.sum( mask )
+            dls_binned_sum[i] = np.sum( dls_to_bin[mask] )
+            ell_binned_weigthed_sum[i] = np.sum( ell_to_bin[mask] * dls_to_bin[mask])
+#             if i==0:
+#                 print('i=0')
+#                 print(mask)
+#                 print(count_bin)
+#                 print(dls_binned_sum)
+#                 print(ell_binned_weigthed_sum)
+#             mask = (ell_to_bin >= bin_edges[i]) * (ell_to_bin < bin_edges[i+1])
+#             weight = dls_to_bin[mask]/np.sum(dls_to_bin[mask])
+#             ell_binned[i] = np.sum(weight*ell_to_bin[mask]) # it doesn't work well if cls_to_bin is extremely sharp
+#             dls_binned[i] = np.sum(dls_to_bin[mask])/np.sum(mask)
+        
+        ell_binned = ( ell_binned_weigthed_sum / dls_binned_sum ).astype(int)
+        
+        if clmean:
+            
+            dls_binned = dls_binned_sum / count_bin
+            
+        else:
+            
+            dls_binned = np.zeros(len(ell_binned))
+            
+            for i in range(len(ell_binned)):
+                
+                dls_binned[i] = dls_to_bin[ell_binned[i]-lmin]
+            
+        deltaell_binned = bin_edges[1:] - bin_edges[:-1]
+        
+        return ell_binned, dls_binned, deltaell_binned, bin_edges
+
+def give_dl_bb(r=0, Alens=1.):
+    if lensing == 'yes':        
+        power_spectrum = None
+        power_spectrum *= Alens
+        power_spectrum += r * fit_model
+        return power_spectrum
+    elif lensing == 'no':
+        power_spectrum = r * fit_model
+        return power_spectrum
+    else:
+        raise Exception('Choose lensing yes or no')
+        return None
+
+def log_prior(x):
+    
+    if lensing == 'yes':
+
+        r, Alens = x
+
+        if r > 1 or r < -1:
+            return -np.inf
+    
+        if Alens < 0.1 or Alens > 4:
+            return -np.inf
+
+    elif lensing == 'no':
+
+        r = x
+
+        if r > 1 or r < -1:
+            return -np.inf
+    
+    else:
+        
+        raise Exception('Choose lensing yes or no')
+        
+    return 0
+
+def like(x):
+    
+    if lensing == 'yes':
+        
+        r, Alens = x
+
+        ymodel = np.array([give_dl_bb(r, Alens)])
+        yobs = observation
+        res = ymodel - yobs
+
+        lp = log_prior(x)
+
+        L_cc2 = - 0.5 * ((res[0] @ cov_inv @ res[0].T))
+
+        L = lp + L_cc2
+
+        return L
+    
+    elif lensing == 'no':
+        
+        r = x
+
+        ymodel = np.array([give_dl_bb(r, Alens=0)])
+        yobs = observation
+        res = ymodel - yobs
+
+        lp = log_prior(x)
+
+        L_cc2 = - 0.5 * ((res[0] @ cov_inv @ res[0].T))
+
+        L = lp + L_cc2
+
+        return L    
+```
+
+```{python}
+base_dir = '/home/nahue-ofi/'
+
+lmin = 10
+Tcmb = 2.7255*1e6 #muK
+lensing = 'no'
+clmean= False
+binning_type = 'by_number_modes' # 'no_binning' # 'equally_spaced' #
+noise_level_obs = 1
+nwalkers = 32
+mcmc_iterations = 500
+burnin_mc = 70
+thin_mc = 8
+
+n_runs_array = [500] #[100,500]
+
+r = [0.03, 0.025, 0.02, 0.015, 0.01, 0.008, 0.005, 0.003, 0.001] #[0.03, 0.02, 0.01, 0.005, 0.001] # [0.03, 0.025, 0.02, 0.015, 0.01, 0.008, 0.005, 0.003, 0.001]
+sim_type_list = ['int_std']#['std_std', 'int_int'] # ['std_std', 'int_std', 'int_int','std_nogws']
+
+thetabeam_arcmin_array = [1]#[1, 2] #[1, 2] #[0.5, 1, 2] # arcmin FWHM
+
+w_inv_sqrt_array = [0.43]#[0.43, 0.61] # [0, 0.33, 0.65, 1, 2]
+
+f_sky_array = [0.75]#, 1] #[0.75, 1]#[0.1, 0.4, 1] # [1, .1] # fraction of the sky to observe
+
+lmax_array = [1000] #[600, 1000]#
+Nbins_array = [100] #[50, 100] # set to 0 for no binning
+
+delneff_array = [0.5]#[0.5, 0.3, 0.1] #[0.1] # 
+logzint_array = ['70']#['09','46', '70'] #['09','46','70'] # ['46'] #
+
+save_figures = True
+do_not_overwrite = True
+```
+
+```{python}
+save_directory_dicts = '/home/nahue-ofi/bias-in-r-DR-interactions/results/dicts/'
+save_directory_figs = '/home/nahue-ofi/bias-in-r-DR-interactions/results/figures/'
+
+iteration = 0
+total_configs = len(w_inv_sqrt_array) * len(f_sky_array) * len(thetabeam_arcmin_array) * len(logzint_array) * len(delneff_array) * len(sim_type_list) * len(r)
+
+print(f'You will run {len(n_runs_array)} simulations with {n_runs_array} noise realizations, respectively, for {total_configs} different configurations.')
+
+for in_runs, n_runs in enumerate(n_runs_array):
+
+    total_iterations = total_configs * n_runs
+    print(f'This {in_runs+1} of {len(n_runs_array)} simulation will have {n_runs} noisy realizations for the {total_configs} configurations. Total iterations = {total_iterations}.')
+    
+    if in_runs > 0:
+        pbar.close()
+
+    pbar = tqdm(total=total_iterations)
+
+    for idneff, delneff in enumerate(delneff_array):
+        
+        for izint, logzint in enumerate(logzint_array):
+            
+            delneff_string = str(delneff).replace('.', '')
+            logzint_string = str(logzint).replace('.', '')
+            
+            # Load once
+            ell_base = np.load(base_dir + f'bias-in-r-DR-interactions/Dls/ell_delneff.npy')[lmin:lmax_array[0]+1]
+            dl_nogws_nolensing = np.load(base_dir + f'bias-in-r-DR-interactions/Dls/dl_fiducial_r1_nogw_nolensing_delneff{delneff_string}.npy')[lmin:lmax_array[0]+1]
+            dl_std_nolensing = np.load(base_dir + f'bias-in-r-DR-interactions/Dls/dl_fiducial_r1_std_nolensing_delneff{delneff_string}.npy')[lmin:lmax_array[0]+1]
+            dl_int_nolensing = np.load(base_dir + f'bias-in-r-DR-interactions/Dls/dl_fiducial_r1_std_nint_nolensing_delneff{delneff_string}_log10zint{logzint_string}.npy')[lmin:lmax_array[0]+1]
+    
+            for Nbins in Nbins_array:
+                
+                for lmax in lmax_array:
+                
+                    for ibeam, thetabeam_arcmin in enumerate(thetabeam_arcmin_array):
+                
+                        for iw, w_inv_sqrt in enumerate(w_inv_sqrt_array):
+                
+                            for if_sky, f_sky in enumerate(f_sky_array):
+                                
+                                for ist, sim_type in enumerate(sim_type_list):
+                            
+                                    for ir, r_data in enumerate(r):
+
+                                        thetabeam_rad = thetabeam_arcmin * np.pi / 180 / 60
+                                        
+                                        w_inv = ( w_inv_sqrt * np.pi / 10800 )**2 # in ( muK rad )^2
+                                        
+                                        w_inv_sqrt_string = str(w_inv_sqrt).replace('.', '-')
+                                        r_data_string = str(r_data).replace('.', '-')
+                                        thetabeam_arcmin_string = str(thetabeam_arcmin).replace('.', '-')
+                                        f_sky_string = str(f_sky).replace('.', '-')
+
+                                        if do_not_overwrite:
+
+                                            if os.path.exists(f'{save_directory_dicts}'f'r_mean_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                                    f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                                    f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}.npy'):
+                                                
+                                                print(f'{save_directory_dicts}'f'r_mean_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                                    f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                                    f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}'' already exists, skipping this computation.')
+
+                                                continue                                       
+
+                                        
+                                        ## "observed" data
+                                        
+                                        if lensing == 'yes':
+                                            
+                                            if sim_type == 'std_std':
+                                                data = r_data*dl_std_withlensing
+                                                fit_model = dl_std_withlensing
+                                            
+                                            elif sim_type == 'int_int':
+                                                data = r_data*dl_int_withlensing
+                                                fit_model = dl_int_withlensing
+                                            
+                                            elif sim_type == 'int_std':
+                                                data = r_data*dl_int_withlensing
+                                                fit_model = dl_std_withlensing
+                                            
+                                            elif sim_type == 'std_nogws':
+                                                data = r_data*dl_std_withlensing
+                                                fit_model = dl_nogws_withlensing
+                                        
+                                        elif lensing == 'no':
+                                            
+                                            if sim_type == 'std_std':
+                                                data = r_data*dl_std_nolensing
+                                                fit_model = dl_std_nolensing
+                                            
+                                            elif sim_type == 'int_int':
+                                                data = r_data*dl_int_nolensing
+                                                fit_model = dl_int_nolensing
+                                            
+                                            elif sim_type == 'int_std':
+                                                data = r_data*dl_int_nolensing
+                                                fit_model = dl_std_nolensing
+                                            
+                                            elif sim_type == 'std_nogws':
+                                                data = r_data*dl_std_nolensing
+                                                fit_model = dl_nogws_nolensing
+                                                
+                                                
+                                        ell_binned, dls_binned, deltaell_binned, bin_edges = binning_dls(ell=ell_base,dls=data,lmin=lmin,lmax=lmax,Nbins=Nbins,clmean=clmean,binning_type=binning_type)
+                                       
+                                        variance = 2 / ( 2 * ell_binned + 1 ) / deltaell_binned / f_sky * ( dls_binned + 
+                                                        ( ell_binned * ( ell_binned + 1 ) / ( 2 * np.pi ) ) *
+                                                        w_inv * np.exp( ell_binned * ( ell_binned + 1 ) * thetabeam_rad**2 / ( 8 * np.log(2) ) ) )**2
+
+                                        # variance = 2 / ( 2 * ell_binned + 1 ) / deltaell_binned / f_sky * ( dls_binned + 
+                                        #             ( ell_binned * ( ell_binned + 1 ) / ( 2 * np.pi ) ) *
+                                        #               w_inv * np.exp( ell_binned**2 * thetabeam**2 / ( 8 * np.log(2) ) ) )**2
+
+                                        cov_cc_diag = np.zeros( ( len( ell_binned ), len( ell_binned ) ) )
+                                        np.fill_diagonal( cov_cc_diag, variance )
+                                        cov = cov_cc_diag
+                                        cov_inv = np.linalg.inv( cov )
+                                        
+                                        if lensing == 'yes':
+                                            
+                                            nparams = 2
+                                            
+                                            x0 = np.zeros((nwalkers, nparams))
+                                            x0[:, 0] = np.random.normal(r_data*(1.3), r_data/3, (nwalkers))
+                                            x0[:, 1] = np.random.normal(1, 0.01, (nwalkers))
+                                            
+                                            r_mean = np.zeros(n_runs)
+                                            r_std = np.zeros(n_runs)
+                                            Alens_std = np.zeros(n_runs)
+                                            Alens_std = np.zeros(n_runs)
+                                            
+                                        elif lensing == 'no':
+                                            
+                                            nparams = 1
+                                            x0 = np.zeros((nwalkers, nparams))
+                                            x0[:, 0] = np.random.normal(r_data*(1.3), r_data/3, (nwalkers))
+                                        
+                                            r_mean = np.zeros(n_runs)
+                                            r_std = np.zeros(n_runs)
+                                            
+                                        fit_model = np.interp(ell_binned, ell_base, fit_model)
+                                        
+                                        for i in range(n_runs):
+
+                                            start = time.perf_counter()
+                                        
+                                            observation = dls_binned + noise_level_obs * np.random.multivariate_normal(np.zeros(len(dls_binned)),cov)  
+                                        
+                                            # with multiprocessing.Pool(n_cores) as pool:
+                                            #     sampler = emcee.EnsembleSampler(nwalkers, nparams, like, pool=pool)
+                                            #     sampler.run_mcmc(x0, mcmc_iterations)
+
+                                            sampler = emcee.EnsembleSampler(nwalkers, nparams, like)
+                                            sampler.run_mcmc(x0, mcmc_iterations)
+
+                                            # tau = sampler.get_autocorr_time()
+                                            # burnin_mc = int(4 * max(tau))
+                                            # thin_mc = int(0.5 * min(tau))
+                                            # print(f'burn in = {burnin_mc} and thin = {thin_mc}')
+                                            
+                                            chains = sampler.get_chain()
+                                            chainflat = sampler.get_chain(discard=burnin_mc, thin=thin_mc, flat=True)
+
+                                            with suppress_stdout():
+                                                
+                                                s = MCSamples(samples=chainflat)
+
+                                            if save_figures == True:
+                                                
+                                                if i == 0:
+                                                    
+                                                    for j in range(nparams):
+                                            
+                                                        plt.figure()
+                                            
+                                                        for k in range(nwalkers):
+                                                            plt.plot(chains[:, k, j], '-k', alpha=0.05)
+                                                        plt.plot(np.mean(chains, axis=1)[:, j], '-r')
+                                                        plt.plot(np.std(chains, axis=1)[:, j], '-b')
+                                                        plt.grid()
+                                                        plt.tight_layout()
+                                                        plt.savefig(f'{save_directory_figs}'f'chains_1realization_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                                    f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                                    f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}')
+                                                        plt.close()
+                                            
+                                            
+                                                    # Triangle plot
+                                                    g = plots.get_subplot_plotter(width_inch=8)
+                                                    g.triangle_plot([s], filled=True, title_limit=1)
+                                                    plt.savefig(f'{save_directory_figs}'f'r_posterior_1realization_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                                    f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                                    f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}')
+                                                    plt.close()
+                                                    
+                                                    plt.figure()
+                                                    
+                                                    for j in range(10):
+                                                        if j==0:
+                                                            plt.plot(ell_binned,dls_binned + noise_level_obs * np.random.multivariate_normal(np.zeros(len(dls_binned)),cov),'.',color='C0',alpha=0.3,label='observation')
+                                                        plt.plot(ell_binned,dls_binned + noise_level_obs * np.random.multivariate_normal(np.zeros(len(dls_binned)),cov),'.',color='C0',alpha=0.3)
+                                                    plt.plot(ell_binned,dls_binned,label='true spectrum')
+                                                    plt.xscale('log')
+                                                    plt.yscale('log')
+                                                    plt.grid()
+                                                    plt.legend()
+                                                    plt.savefig(f'{save_directory_figs}'f'observations_true_spectrum_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                                    f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                                    f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}')
+                                                    plt.close()
+                                        
+                                            if lensing == 'yes':
+                                                r_mean[i] = np.mean(s[0])
+                                                r_std[i] = np.std(s[0])
+                                                Alens_mean[i] = np.mean(s[1])
+                                                Alens_std[i] = np.std(s[1])
+                                            elif lensing == 'no':
+                                                r_mean[i] = np.mean(s[0])
+                                                r_std[i] = np.std(s[0])
+
+                                            pbar.update(1)
+
+                                        np.save(f'{save_directory_dicts}'f'r_mean_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                                f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                                f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}',r_mean)
+                                        np.save(f'{save_directory_dicts}'f'r_std_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                                f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                                f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}',r_std)
+
+```
+
+```{python}
+
+```
+
+```{python}
+
+```
+
+```{python}
+
+```
+
+```{python}
+loading_dir = base_dir+'bias-in-r-DR-interactions/results/dicts/'
+
+## try to load every possible combination in a dictionary called results
+
+r = [0.03, 0.025, 0.02, 0.015, 0.01, 0.008, 0.005, 0.003, 0.001]
+
+sim_type_list = ['std_std', 'int_std', 'int_int','std_nogws']
+
+n_runs_array = [100, 500] #[100, 500]
+
+thetabeam_arcmin_array = [0.5, 1, 2] # arcmin
+w_inv_sqrt_array = [0, 0.33, 0.43, 0.61, 0.65, 1, 2]
+f_sky_array = [0.1, 0.4, 0.75, 1]
+
+lmax_array = [600, 1000]
+Nbins_array = [50, 100]
+
+delneff_array = [0.5, 0.3, 0.1] 
+logzint_array = ['09','46','70']
+
+results = {}
+
+for n_runs in n_runs_array:
+    
+    for delneff in delneff_array:
+        for logzint in logzint_array:
+            delneff_string = str(delneff).replace('.', '')
+            logzint_string = str(logzint).replace('.', '')
+            for Nbins in Nbins_array:
+                
+                for lmax in lmax_array:
+                
+                    for thetabeam_arcmin in thetabeam_arcmin_array:
+                
+                        for w_inv_sqrt in w_inv_sqrt_array:
+                
+                            for f_sky in f_sky_array:
+                                
+                                for sim_type in sim_type_list:
+                                    
+                                    for r_data in r:
+                                        
+                                        w_inv_sqrt_string = str(w_inv_sqrt).replace('.', '-')
+                                        r_data_string = str(r_data).replace('.', '-')
+                                        thetabeam_arcmin_string = str(thetabeam_arcmin).replace('.', '-')
+                                        f_sky_string = str(f_sky).replace('.', '-')
+                                
+                                        try:
+                                            r_mean = np.load(loading_dir+f'r_mean_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                                        f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                                        f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}.npy')#_delneff03_logzint70
+                                            r_std = np.load(loading_dir+f'r_std_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                                        f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                                        f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}.npy')#_delneff03_logzint70
+                                            results[f'r_mean_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                                        f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                                        f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}'] = r_mean
+                                            results[f'r_std_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                                        f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                                        f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}'] = r_std
+                                        except:
+                                            print(f'No results found for {sim_type}, r={r_data_string}, beam={thetabeam_arcmin_string}arcmin, w_inv_sqrt={w_inv_sqrt}muKarcmin, fsky={f_sky_string}, lmax={lmax}, Nbins={Nbins}, deltaneff={delneff_string}, logzint={logzint_string}, nruns={n_runs}')
+                                            pass
+
+print(results.keys())
+```
+
+```{python}
+## use the existing combinations to plot
+
+r = [0.03, 0.025, 0.02, 0.015, 0.01, 0.008, 0.005, 0.003, 0.001]#[0.03, 0.02, 0.01, 0.005, 0.001]
+
+sim_type_list = ['int_std']
+
+n_runs = 500
+
+thetabeam_arcmin_array = [1, 2] # arcmin
+w_inv_sqrt_array = [0.43, 0.61 ]#0.33, 0.65, 1, 2]
+f_sky_array = [0.75, 1]#[0.1, 0.4, 1]
+
+lmax = 1000
+Nbins = 100
+
+delneff_array = [0.5, 0.3, 0.1]#, 0.3, 0.1] 
+logzint_array = ['09','46','70']
+
+deltar = np.zeros((len(delneff_array),len(logzint_array),len(sim_type_list),len(r),n_runs,len(w_inv_sqrt_array),len(thetabeam_arcmin_array),len(f_sky_array)))
+deltar_r = np.zeros((len(delneff_array),len(logzint_array),len(sim_type_list),len(r),n_runs,len(w_inv_sqrt_array),len(thetabeam_arcmin_array),len(f_sky_array)))
+
+for iw, w_inv_sqrt in enumerate(w_inv_sqrt_array):
+
+    w_inv_sqrt_string = str(w_inv_sqrt).replace('.', '-')
+
+    for if_sky, f_sky in enumerate(f_sky_array):
+
+        f_sky_string = str(f_sky).replace('.', '-')
+
+        for ibeam, thetabeam_arcmin in enumerate(thetabeam_arcmin_array):
+
+            thetabeam_arcmin_string = str(thetabeam_arcmin).replace('.', '-')
+            
+            for idn, delneff in enumerate(delneff_array):
+
+                delneff_string = str(delneff).replace('.', '')
+
+                for izint, logzint in enumerate(logzint_array):
+
+                    logzint_string = str(logzint).replace('.', '')
+
+                    for isim, sim_type in enumerate(sim_type_list): # 4 histogramas por cada valor de r_true con diferentes medias
+
+                        for ir,r_data in enumerate(r):
+
+                            try:
+
+                                r_data_string = str(r_data).replace('.', '-')
+
+                                deltar[idn,izint,isim,ir,:,iw,ibeam,if_sky] = (results[f'r_mean_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                    f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                    f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}']-r_data)
+                                deltar_r[idn,izint,isim,ir,:,iw,ibeam,if_sky] = deltar[idn,izint,isim,ir,:,iw,ibeam,if_sky]/r_data
+                            except:
+                                print(f'Error loading r_mean_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                    f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                    f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}')
+```
+
+```{python}
+## use the existing combinations to plot CV only if we cannot do it with the previous cell
+
+# r_cvo = [0.03, 0.02, 0.01, 0.005, 0.001]
+r_cvo = [0.03, 0.025, 0.02, 0.015, 0.01, 0.008, 0.005, 0.003, 0.001]
+
+sim_type_list_cvo = ['int_std']
+
+# n_runs_cvo = 100
+n_runs_cvo = 500
+
+thetabeam_arcmin_array_cvo = [1] # arcmin
+w_inv_sqrt_array_cvo = [0]
+f_sky_array_cvo = [0.75, 1]#[0.1, 0.4, 1]
+
+lmax_cvo = 1000
+Nbins_cvo = 100
+
+delneff_array_cvo = [0.5]#, 0.3, 0.1]#, 0.3, 0.1] 
+logzint_array_cvo = ['70']#['09','46','70']
+
+deltar_cvo = np.zeros((len(delneff_array_cvo),len(logzint_array_cvo),len(sim_type_list_cvo),len(r_cvo),n_runs_cvo,len(w_inv_sqrt_array_cvo),len(thetabeam_arcmin_array_cvo),len(f_sky_array_cvo)))
+deltar_r_cvo = np.zeros((len(delneff_array_cvo),len(logzint_array_cvo),len(sim_type_list_cvo),len(r_cvo),n_runs_cvo,len(w_inv_sqrt_array_cvo),len(thetabeam_arcmin_array_cvo),len(f_sky_array_cvo)))
+
+for iw, w_inv_sqrt in enumerate(w_inv_sqrt_array_cvo):
+
+    w_inv_sqrt_string = str(w_inv_sqrt).replace('.', '-')
+
+    for if_sky, f_sky in enumerate(f_sky_array_cvo):
+
+        f_sky_string = str(f_sky).replace('.', '-')
+
+        for ibeam, thetabeam_arcmin in enumerate(thetabeam_arcmin_array_cvo):
+
+            thetabeam_arcmin_string = str(thetabeam_arcmin).replace('.', '-')
+            
+            for idn, delneff in enumerate(delneff_array_cvo):
+
+                delneff_string = str(delneff).replace('.', '')
+
+                for izint, logzint in enumerate(logzint_array_cvo):
+
+                    logzint_string = str(logzint).replace('.', '')
+
+                    for isim, sim_type in enumerate(sim_type_list_cvo): # 4 histogramas por cada valor de r_true con diferentes medias
+
+                        for ir,r_data in enumerate(r_cvo):
+
+                            try:
+
+                                r_data_string = str(r_data).replace('.', '-')
+
+                                deltar_cvo[idn,izint,isim,ir,:,iw,ibeam,if_sky] = (results[f'r_mean_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                    f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax_cvo}_Nbins{Nbins_cvo}'
+                                                    f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs_cvo}']-r_data)
+                                deltar_r_cvo[idn,izint,isim,ir,:,iw,ibeam,if_sky] = deltar_cvo[idn,izint,isim,ir,:,iw,ibeam,if_sky]/r_data
+                            except:
+                                print(f'Error loading r_mean_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                    f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax_cvo}_Nbins{Nbins_cvo}'
+                                                    f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs_cvo}')
+```
+
+```{python}
+print(deltar.shape)
+print(deltar_cvo.shape)
+```
+
+```{python}
+mpl.rcParams['font.size'] = 18  # Set global font size
+mpl.rcParams['axes.titlesize'] = 20  # Larger title font
+mpl.rcParams['axes.labelsize'] = 18  # Larger axis label font
+
+colors_tc = ['#3C536D', '#DAC746', '#3390D7', '#DC4D57', '#237b68', '#B0705F']
+colors_standard = [
+    "#1b365d",  # dark blue
+    "#e3b505",  # golden yellow
+    "#2a7fba",  # medium blue
+    "#d72638",  # strong red
+    "#228174",  # teal/green
+    "#a56344",  # brownish
+]
+colors_tc = colors_standard
+
+mpl.rcParams['font.size'] = 18  # Set global font size
+mpl.rcParams['axes.titlesize'] = 4  # Larger title font
+mpl.rcParams['axes.labelsize'] = 18  # Larger axis label font
+```
+
+```{python}
+color_nhigh = colors_tc[1]#'#DAC746'#'C0'
+color_nlow = colors_tc[0]#'#3C536D'#'C1'
+
+plt.figure( figsize = (8, 7), dpi = 100 )
+
+lw = 2 # 1.2
+ms = 5.5 # 4.5
+
+thetabeam_arcmin_array = [1, 2]
+
+w_inv_sqrt_array = [0.43, 0.61 ]
+
+f_sky_array = [0.75, 1]
+
+## noise 1
+if_sky = 0
+iw = 0
+ibeam = 0
+
+# characteristic_sigma_cvo_1 = np.max(np.std(deltar[:,0,0,:,:,0,ibeam,if_sky],axis=2),axis=0)
+characteristic_sigma_cvo_1 = np.max(np.std(deltar_cvo[:,0,0,:,:,0,0,if_sky],axis=2),axis=0)
+
+characteristic_sigma_1 = np.max(np.std(deltar[:,2,0,:,:,iw,ibeam,if_sky],axis=2),axis=0)
+
+plt.plot(r,np.abs(np.mean(deltar[0,2,0,:,:,iw,ibeam,if_sky],axis=1)),'o:',lw=lw,ms=ms,color=color_nlow,label=r'$\Delta N_{\rm eff}=0.5$ Noise 1')
+plt.plot(r,np.abs(np.mean(deltar[1,2,0,:,:,iw,ibeam,if_sky],axis=1)),'o--',lw=lw,ms=ms,color=color_nlow,label=r'$\Delta N_{\rm eff}=0.3$ Noise 1')
+plt.plot(r,np.abs(np.mean(deltar[2,2,0,:,:,iw,ibeam,if_sky],axis=1)),'o-',lw=lw,ms=ms,color=color_nlow,label=r'$\Delta N_{\rm eff}=0.1$ Noise 1')
+
+
+## noise 2
+if_sky = 0
+iw = 1
+ibeam = 1
+
+# characteristic_sigma_cvo_2 = np.max(np.std(deltar[:,0,0,:,:,0,ibeam,if_sky],axis=2),axis=0)
+characteristic_sigma_cvo_2 = np.max(np.std(deltar_cvo[:,0,0,:,:,0,0,if_sky],axis=2),axis=0)
+
+characteristic_sigma_2 = np.max(np.std(deltar[:,2,0,:,:,iw,ibeam,if_sky],axis=2),axis=0)
+
+plt.plot(r,np.abs(np.mean(deltar[0,2,0,:,:,iw,ibeam,if_sky],axis=1)),'o:',lw=lw,ms=ms,color=color_nhigh)
+plt.plot(r,np.abs(np.mean(deltar[1,2,0,:,:,iw,ibeam,if_sky],axis=1)),'o--',lw=lw,ms=ms,color=color_nhigh)
+plt.plot(r,np.abs(np.mean(deltar[2,2,0,:,:,iw,ibeam,if_sky],axis=1)),'o-',lw=lw,ms=ms,color=color_nhigh)
+
+
+# plt.plot(r,characteristic_sigma_cvo,'--',color='black',lw=0.5)
+
+plt.fill_between(r, characteristic_sigma_1, alpha=0.35, color=color_nlow,label=r'$\sigma$ Noise 1')
+plt.fill_between(r, characteristic_sigma_2, alpha=0.35, color=color_nhigh)#,label=r'$\sigma$ Noise 2')
+plt.fill_between(r_cvo, characteristic_sigma_cvo_1, alpha=0.6, color='dimgrey',label=r'$\sigma$ only CV')
+# plt.fill_between(r_cvo, characteristic_sigma_cvo_2, alpha=0.6, color='dimgrey',label=r'$\sigma$ only CV 2')
+
+# plt.suptitle(rf'$f_{{\rm sky}}$ = {f_sky}, $\theta_{{\rm FWHM}}$={thetabeam_arcmin_array[0]} arcmin, $\Delta N_{{\rm eff}}={delneff_array[ineff]}$')
+plt.yscale('log')
+# plt.xscale('log')
+plt.xlabel(r'$r$')
+plt.ylabel(r'Bias $\Delta r$')
+# plt.legend(loc='center left', bbox_to_anchor=(1, 0.5))
+plt.legend(loc=(0.45,0.02))
+# plt.legend(loc='lower right')
+plt.grid()
+plt.tight_layout()
+
+# plt.savefig('main_result_deltar_2.png', bbox_inches="tight", pad_inches=0.02)
+plt.savefig('main_result_deltar_2.pdf', bbox_inches="tight", pad_inches=0.02)
+```
+
+```{python}
+mpl.rcParams['font.size'] = 13  # Set global font size
+mpl.rcParams['axes.titlesize'] = 14  # Larger title font
+mpl.rcParams['axes.labelsize'] = 14  # Larger axis label font
+
+lw = 2 # 1.2
+ms = 5.5 # 4.5
+
+## noise 1
+if_sky = 0
+iw = 0
+ibeam = 0
+
+# characteristic_sigma_cvo_1 = np.max(np.std(deltar[:,0,0,:,:,0,ibeam,if_sky],axis=2),axis=0)
+characteristic_sigma_cvo_1 = np.max(np.std(deltar_cvo[:,0,0,:,:,0,0,if_sky],axis=2),axis=0)
+
+characteristic_sigma_1 = np.max(np.std(deltar[:,:,0,:,:,iw,ibeam,if_sky],axis=3),axis=(0,1))
+
+
+plt.figure( figsize = (8, 5), dpi = 100 )
+
+colores = [colors_tc[0], colors_tc[1], colors_tc[4]]
+
+lw=1.2
+ms=4.5
+
+omega_rad0 = 8e-5
+omega_mat0 = 0.3
+omega_lambda0 = 1 - omega_mat0 - omega_rad0
+H0 = 1.44*1e-33# in eV
+
+def H(z):
+    return H0 * np.sqrt(omega_rad0 * (1 + z)**4 + omega_mat0 * (1 + z)**3 + omega_lambda0)
+
+alpha2 = 0.188
+Td0 = (7/8*(4/11)**(4/3)*np.array(delneff_array))**(1/4)*2.35e-4 #eV
+# Td0 = np.mean(Td0)
+
+z_int_array=np.asarray([10**0.9,10**4.6,10**7.0])
+logz_int_array = np. log10(z_int_array)
+lambdaphi_array = np.zeros((len(z_int_array),len(Td0)))
+
+for i in range(len(z_int_array)):
+    for j in range(len(Td0)):
+        lambdaphi_array[i,j] = np.sqrt(H(z_int_array[i])/(1+z_int_array[i]) * 23040 / (alpha2*np.pi*Td0[j]))
+
+loglambdaphi_array = np.log10(lambdaphi_array)
+
+plt.plot(r,np.abs(np.mean(deltar[0,2,0,:,:,iw,ibeam,if_sky],axis=1)),'o-',lw=lw,ms=ms,color=colores[0],label=rf'$z_{{\rm int}}=10^{{{logz_int_array[2]:.1f}}}\quad (\lambda\simeq10^{{{loglambdaphi_array[2,0]:.1f}}})$')#\Delta N_{{\rm eff}}={delneff_array[0]}\quad 
+plt.plot(r,np.abs(np.mean(deltar[0,1,0,:,:,iw,ibeam,if_sky],axis=1)),'o--',lw=lw,ms=ms,color=colores[0],label=rf'$z_{{\rm int}}=10^{{{logz_int_array[1]:.1f}}}\quad (\lambda\simeq10^{{{loglambdaphi_array[1,0]:.1f}}})$')#\Delta N_{{\rm eff}}={delneff_array[0]}\quad #,label=r'$\Delta N_{eff}=0.5$ $\log z_{int}=7.0$')
+plt.plot(r,np.abs(np.mean(deltar[0,0,0,:,:,iw,ibeam,if_sky],axis=1)),'o:',lw=lw,ms=ms,color=colores[0],label=rf'$z_{{\rm int}}=10^{{{logz_int_array[0]:.1f}}}\quad (\lambda\simeq10^{{{loglambdaphi_array[0,0]:.1f}}})$')#\Delta N_{{\rm eff}}={delneff_array[0]}\quad #,label=r'$\Delta N_{eff}=0.5$ $\log z_{int}=7.0$')
+
+plt.plot(r,np.abs(np.mean(deltar[1,2,0,:,:,iw,ibeam,if_sky],axis=1)),'o-',lw=lw,ms=ms,color=colores[1])#,label=rf'$\Delta N_{{\rm eff}}={delneff_array[1]}\quad z_{{\rm int}}=10^{{{logz_int_array[2]:.1f}}}\quad (\lambda\simeq10^{{{loglambdaphi_array[2,1]:.1f}}})$')#,label=r'$\Delta N_{eff}=0.3$ $\log z_{int}=7.0$')
+plt.plot(r,np.abs(np.mean(deltar[1,1,0,:,:,iw,ibeam,if_sky],axis=1)),'o--',lw=lw,ms=ms,color=colores[1])#,label=rf'$\Delta N_{{\rm eff}}={delneff_array[1]}\quad z_{{\rm int}}=10^{{{logz_int_array[1]:.1f}}}\quad (\lambda\simeq10^{{{loglambdaphi_array[1,1]:.1f}}})$')#,label=r'$\Delta N_{eff}=0.3$ $\log z_{int}=7.0$')
+plt.plot(r,np.abs(np.mean(deltar[1,0,0,:,:,iw,ibeam,if_sky],axis=1)),'o:',lw=lw,ms=ms,color=colores[1])#,label=rf'$\Delta N_{{\rm eff}}={delneff_array[1]}\quad z_{{\rm int}}=10^{{{logz_int_array[0]:.1f}}}\quad (\lambda\simeq10^{{{loglambdaphi_array[0,1]:.1f}}})$')#,label=r'$\Delta N_{eff}=0.3$ $\log z_{int}=7.0$')
+
+plt.plot(r,np.abs(np.mean(deltar[2,2,0,:,:,iw,ibeam,if_sky],axis=1)),'o-',lw=lw,ms=ms,color=colores[2])#,label=rf'$\Delta N_{{\rm eff}}={delneff_array[2]}\quad z_{{\rm int}}=10^{{{logz_int_array[2]:.1f}}}\quad (\lambda\simeq10^{{{loglambdaphi_array[2,2]:.1f}}})$')#,label=r'$\Delta N_{eff}=0.1$ $\log z_{int}=4.6$')
+plt.plot(r,np.abs(np.mean(deltar[2,1,0,:,:,iw,ibeam,if_sky],axis=1)),'o--',lw=lw,ms=ms,color=colores[2])#,label=rf'$\Delta N_{{\rm eff}}={delneff_array[2]}\quad z_{{\rm int}}=10^{{{logz_int_array[1]:.1f}}}\quad (\lambda\simeq10^{{{loglambdaphi_array[1,2]:.1f}}})$')#,label=r'$\Delta N_{eff}=0.1$ $\log z_{int}=7.0$')
+plt.plot(r,np.abs(np.mean(deltar[2,0,0,:,:,iw,ibeam,if_sky],axis=1)),'o:',lw=lw,ms=ms,color=colores[2])#,label=rf'$\Delta N_{{\rm eff}}={delneff_array[2]}\quad z_{{\rm int}}=10^{{{logz_int_array[0]:.1f}}}\quad (\lambda\simeq10^{{{loglambdaphi_array[0,2]:.1f}}})$')#,label=r'$\Delta N_{eff}=0.1$ $\log z_{int}=7.0$')
+
+plt.fill_between(r, characteristic_sigma_1, alpha=0.4, color='grey',label=r'$\sigma$ Noise')
+plt.fill_between(r_cvo, characteristic_sigma_cvo_1, alpha=0.5, color='dimgrey',label=r'$\sigma$ only CV')
+# plt.plot(r_cvo,characteristic_sigma_max_cvo,'--',color='black',lw=0.5)
+plt.yscale('log')
+# plt.xscale('log')
+plt.xlabel(r'$r$')
+plt.ylabel(r'Bias $\Delta r$')
+plt.legend(loc=(0.56,0.02))
+# plt.legend()
+plt.grid()
+plt.tight_layout()
+plt.savefig('main_result_deltar_different_zintaswell.pdf', bbox_inches="tight", pad_inches=0.02)
+```
+
+```{python}
+
+```
+
+```{python}
+## use the existing combinations to make the violin plot, comparing std-std int-int and int-std
+
+r = [0.03, 0.025, 0.02, 0.015, 0.01, 0.008, 0.005, 0.003, 0.001] #[0.03, 0.02, 0.01, 0.005, 0.001] # [0.03, 0.025, 0.02, 0.015, 0.01, 0.008, 0.005, 0.003, 0.001]
+sim_type_list = ['int_std','std_std','int_int']
+
+thetabeam_arcmin_array = [1] #[0.5, 1, 2] # arcmin FWHM
+
+w_inv_sqrt_array = [0.43]#[0.43, 0.61] # [0, 0.33, 0.65, 1, 2]
+
+f_sky_array = [0.75]#[0.1, 0.4, 1] # [1, .1] # fraction of the sky to observe
+
+lmax_array = [1000] #[600, 1000]#
+Nbins_array = [100] #[50, 100] # set to 0 for no binning
+
+delneff_array = [0.5]#[0.5, 0.3, 0.1] #[0.1] # 
+logzint_array = ['70']#['09','46', '70'] #['09','46','70'] # ['46'] #
+
+n_runs = 500
+
+lmax_array = [1000]
+Nbins_array = [100]
+
+delneff_array = [0.5]#, 0.3, 0.1]#, 0.3, 0.1] 
+logzint_array = ['70']#['09','46','70']
+
+deltar = np.zeros((len(delneff_array),len(logzint_array),len(sim_type_list),len(r),n_runs,len(w_inv_sqrt_array),len(thetabeam_arcmin_array),len(f_sky_array)))
+deltar_r = np.zeros((len(delneff_array),len(logzint_array),len(sim_type_list),len(r),n_runs,len(w_inv_sqrt_array),len(thetabeam_arcmin_array),len(f_sky_array)))
+
+for iw, w_inv_sqrt in enumerate(w_inv_sqrt_array):
+
+    w_inv_sqrt_string = str(w_inv_sqrt).replace('.', '-')
+
+    for if_sky, f_sky in enumerate(f_sky_array):
+
+        f_sky_string = str(f_sky).replace('.', '-')
+
+        for ibeam, thetabeam_arcmin in enumerate(thetabeam_arcmin_array):
+
+            thetabeam_arcmin_string = str(thetabeam_arcmin).replace('.', '-')
+            
+            for idn, delneff in enumerate(delneff_array):
+
+                delneff_string = str(delneff).replace('.', '')
+
+                for izint, logzint in enumerate(logzint_array):
+
+                    logzint_string = str(logzint).replace('.', '')
+
+                    for isim, sim_type in enumerate(sim_type_list): # 4 histogramas por cada valor de r_true con diferentes medias
+
+                        for ir,r_data in enumerate(r):
+
+                            try:
+
+                                r_data_string = str(r_data).replace('.', '-')
+
+                                deltar[idn,izint,isim,ir,:,iw,ibeam,if_sky] = (results[f'r_mean_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                    f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                    f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}']-r_data)
+                                deltar_r[idn,izint,isim,ir,:,iw,ibeam,if_sky] = deltar[idn,izint,isim,ir,:,iw,ibeam,if_sky]/r_data
+                            except:
+                                print(f'Error loading r_mean_{sim_type}_r{r_data_string}_{thetabeam_arcmin_string}arcmin_'
+                                                    f'{w_inv_sqrt_string}muKarcmin_fsky{f_sky_string}_lmax{lmax}_Nbins{Nbins}'
+                                                    f'_delneff{delneff_string}_logzint{logzint_string}_nruns_{n_runs}')
+
+
+```
+
+```{python}
+mpl.rcParams['font.size'] = 14  # Set global font size
+mpl.rcParams['axes.titlesize'] = 20  # Larger title font
+mpl.rcParams['axes.labelsize'] = 18  # Larger axis label font
+
+import pandas as pd
+from scipy.stats import gaussian_kde
+
+r = [0.03, 0.025, 0.02, 0.015, 0.01, 0.008, 0.005, 0.003, 0.001] # [0.03, 0.025, 0.02, 0.015, 0.01, 0.008, 0.005, 0.003, 0.001]
+
+sim_type_list = ['std_std', 'int_int','int_std']#,'std_nogws']
+
+nombres = ["Check STD - STD", "Check INT - INT", "Case of interest INT - STD"]#,'Control case std-nogws']  # Nombres personalizados
+
+ibeam = 0
+iw = 0
+if_sky = 0
+n_runs= 500
+
+# colores = [
+#     "#E69F00",  # orange (instead of yellow, stronger contrast)
+#     "#009E73",  # green (teal-ish, safe)
+#     "#0072B2"  # blue (medium-dark blue)
+# ]
+
+# colores = [colors_tc[1], colors_tc[4], colors_tc[0]]
+
+colores = ["C0", "C1", "C2"]  # Colores personalizados
+
+data = []
+
+for r_data in r:
+
+    r_data_string = str(r_data).replace('.', '-')
+
+    w_string = str(w_inv_sqrt_array[iw]).replace('.', '-')
+    beam_string = str(thetabeam_arcmin_array[ibeam]).replace('.', '-')
+    fsky_string = str(f_sky_array[if_sky]).replace('.', '-')
+
+    for i, (sim_type, nombre, color) in enumerate(zip(sim_type_list, nombres, colores)):
+    # for i, sim_type in enumerate(sim_type_list):  # 4 histogramas por cada valor de r con diferentes medias
+        values = (results[f'r_mean_{sim_type}_r{r_data_string}_{beam_string}arcmin_'
+                                                    f'{w_string}muKarcmin_fsky{fsky_string}_lmax1000_Nbins100'
+                                                    f'_delneff05_logzint70_nruns_{n_runs}']-r_data)/r_data
+        for v in values:
+            data.append([r_data, nombre, v, color])
+
+    # Convertimos los datos en un DataFrame
+    df = pd.DataFrame(data, columns=["r", "histograma", "valor",'color'])
+    
+
+# DataFrame `df` ya definido con columnas: 'r', 'histograma', 'valor', 'color'
+r_vals = sorted(df['r'].unique())
+
+# Especificamos histogramas izquierdos y derecho
+hist_izq = ["Check STD - STD", "Check INT - INT"]
+hist_der = ["Case of interest INT - STD"]
+
+# Mapeo de colores
+colores = {row['histograma']: row['color'] for _, row in df.drop_duplicates('histograma').iterrows()}
+
+fig, ax = plt.subplots(figsize=(8, 7), dpi=100)
+
+gap_offset = 0.04  # espacio entre lados izquierdo y derecho
+
+for i, r_val in enumerate(r_vals):
+    x_pos = i
+    
+    # Lado izquierdo
+    for hist in hist_izq:
+        subset = df[(df['r'] == r_val) & (df['histograma'] == hist)]['valor']
+        if len(subset) < 2:
+            continue
+        kde = gaussian_kde(subset)
+        y = np.linspace(subset.min(), subset.max(), 200)
+        dens = kde(y)
+        dens = 0.4 * dens / dens.max()
+
+        # Añadir extremos con densidad 0 para terminar en punta
+        y = np.concatenate(([y.min() - 0.01], y, [y.max() + 0.01]))
+        dens = np.concatenate(([0], dens, [0]))
+
+        ax.fill_betweenx(y, x_pos - dens - gap_offset/2, x_pos - gap_offset/2,
+                         color=colores[hist], linewidth=1.2, alpha=0.45, edgecolor='dimgrey',
+                         label=hist if i == 0 else None)
+        
+        # Media y desviación estándar
+        media = subset.mean()
+        std = subset.std()
+
+        # Punto para la media
+        ax.plot(x_pos - gap_offset/2 - 0.2, media, 'o', color=colores[hist], markersize=5, zorder=10,alpha=1)
+
+        # Línea para la desviación estándar
+        ax.vlines(x=x_pos - gap_offset/2 - 0.2, ymin=media - std, ymax=media + std,
+                  color=colores[hist], linewidth=1.5, zorder=9,alpha=1)
+        
+    # Lado derecho
+    for hist in hist_der:
+        subset = df[(df['r'] == r_val) & (df['histograma'] == hist)]['valor']
+        if len(subset) < 2:
+            continue
+        kde = gaussian_kde(subset)
+        y = np.linspace(subset.min(), subset.max(), 200)
+        dens = kde(y)
+        dens = 0.4 * dens / dens.max()
+
+        # Añadir extremos en punta
+        y = np.concatenate(([y.min() - 0.01], y, [y.max() + 0.01]))
+        dens = np.concatenate(([0], dens, [0]))
+
+        ax.fill_betweenx(y, x_pos + gap_offset/2, x_pos + gap_offset/2 + dens,
+                         color=colores[hist], linewidth=1.2, alpha=0.45, edgecolor='dimgrey',
+                         label=hist if i == 0 else None)
+
+        # Media y desviación estándar
+        media = subset.mean()
+        std = subset.std()
+
+        # Punto para la media
+        ax.plot(x_pos + gap_offset/2 + 0.2, media, 'o', color=colores[hist_der[0]], markersize=5, zorder=10,alpha=1)
+
+        # Línea para la desviación estándar
+        ax.vlines(x=x_pos + gap_offset/2 + 0.2, ymin=media - std, ymax=media + std,
+                  color=colores[hist_der[0]], linewidth=1.5, zorder=9,alpha=1)
+
+# Ejes y estilo
+ax.axhline(0, color='gray', linestyle='--', linewidth=1.5)
+ax.set_xticks(range(len(r_vals)))
+ax.set_xticklabels([f"{r:.3f}" for r in r_vals])
+ax.set_xlabel(r"$r$")
+ax.set_ylabel(r"$\Delta r / r$")
+# ax.set_title("Relative bias as a function of $r$", fontsize=14)
+ax.legend(title="Simulation type")#, loc='upper right')
+# ax.set_ylim(-0.0812, 0.0812)
+ax.grid(linestyle=':')#True, linestyle=':', alpha=0.6)
+plt.tight_layout()
+plt.savefig('violin_3halfdist_r_deltaneff05_zint70.pdf', bbox_inches="tight", pad_inches=0.02)
+# plt.show()
+
+```
+
+```{python}
+
+```
